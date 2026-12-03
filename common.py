@@ -191,7 +191,7 @@ class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
     _wrapper: list[str | PathLike[str]]
 
-    def __init__(self, dbus_proxy: DbusProxy) -> None:
+    def __init__(self, dbus_proxy: DbusProxy, unshare_pid: bool = True) -> None:
         super().__init__("bwrap")
         self.dbus_proxy = dbus_proxy
         self._wrapper = []
@@ -199,6 +199,16 @@ class Bwrap(CmdBuilder):
         self.opt("die-with-parent")
         self.opt("new-session")
         self.opt("clearenv")
+        # Namespaces. IPC is left shared because X11 MIT-SHM needs it.
+        # User namespaces stay enabled because pressure-vessel (used by UMU)
+        # runs its own bwrap inside this sandbox.
+        self.opt("unshare-user")
+        self.opt("uid", str(os.getuid()))
+        self.opt("gid", str(os.getgid()))
+        if unshare_pid:
+            self.opt("unshare-pid")
+        self.opt("unshare-uts")
+        self.opt("unshare-cgroup-try")
         # Base filesystem
         self.opt("proc", "/proc")
         self.opt("tmpfs", "/tmp")
@@ -207,9 +217,10 @@ class Bwrap(CmdBuilder):
         self.ro("/bin", required=True)
         self.ro("/lib", required=True)
         self.ro("/lib64", required=True)
+        self.ro("/sbin")
         self.dir(XDG_RUNTIME_DIR, mode=0o0700)
         # Basic environment
-        self.env("PATH", "/usr/bin")
+        self.env("PATH", "/usr/bin:/usr/sbin")
         self.env("HOME")
         self.env("XDG_CACHE_HOME")
         self.env("XDG_CONFIG_HOME")
