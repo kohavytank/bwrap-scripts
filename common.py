@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import random
+import re
 import shlex
 import shutil
 import string
@@ -244,6 +245,120 @@ def _is_joystick(dev: str) -> bool:
     return "E:ID_INPUT_JOYSTICK=1" in props and "E:ID_INPUT_KEYBOARD=1" not in props
 
 
+def _gamescope_ancestor() -> int | None:
+    """PID of the closest gamescope process this one runs under"""
+    pid = os.getppid()
+    while pid > 1:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            if Path(exe).name == "gamescope":
+                return pid
+        except OSError:
+            pass  # e.g. a process of another user
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return None
+        # The command name may contain spaces or parentheses
+        pid = int(stat.rsplit(")", 1)[1].split()[1])
+    return None
+
+
+def _listening_unix_inodes(path: str) -> set[str]:
+    """Inodes of the Unix sockets listening on a filesystem path"""
+    inodes = set()
+    with open("/proc/net/unix") as f:
+        next(f)
+        for line in f:
+            # Num RefCount Protocol Flags Type St Inode [Path]
+            fields = line.split()
+            if len(fields) >= 8 and fields[7] == path and int(fields[3], 16) & 0x10000:
+                inodes.add(fields[6])
+    return inodes
+
+
+def _socket_inodes(pid: int) -> set[str]:
+    """Inodes of the sockets a process holds open"""
+    inodes = set()
+    fd_dir = f"/proc/{pid}/fd"
+    for fd in os.listdir(fd_dir):
+        try:
+            target = os.readlink(f"{fd_dir}/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[len("socket:[") : -1])
+    return inodes
+
+
+def _holds_listening_socket(pid: int, path: str | PathLike[str]) -> bool:
+    """Whether a process holds the socket listening on a filesystem path"""
+    try:
+        return bool(_listening_unix_inodes(str(path)) & _socket_inodes(pid))
+    except OSError:
+        return False
+
+
+def _socketpair_peers() -> dict[str, str]:
+    """
+    Inode of each unnamed connected Unix socket (e.g. from socketpair()) to
+    the inode of its peer. Connections accepted on a listening socket are
+    left out, as they carry its name.
+    """
+    try:
+        out = subprocess.run(
+            ["ss", "-xaH"], check=True, capture_output=True, text=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    # Netid State Recv-Q Send-Q Local-Address Inode Peer-Address Peer-Inode
+    return {
+        f[-3]: f[-1]
+        for f in map(str.split, out.splitlines())
+        if len(f) >= 8 and f[-4] == "*"
+    }
+
+
+def _xwayland_of(gamescope: int, listening: set[str]) -> bool:
+    """
+    Whether an Xwayland spawned by this gamescope holds a listening socket.
+    It is reparented to init, so it is recognised by the socket pairs that
+    gamescope created to talk to it, not by gamescope connecting to it as an
+    X client (as with a host Xwayland).
+    """
+    gamescope_sockets = _socket_inodes(gamescope)
+    peers = None
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if not Path(os.readlink(f"/proc/{pid}/exe")).name.startswith("Xwayland"):
+                continue
+            sockets = _socket_inodes(int(pid))
+        except OSError:
+            continue
+        if listening & sockets:
+            peers = peers if peers is not None else _socketpair_peers()
+            if any(peers.get(s) in gamescope_sockets for s in sockets):
+                return True
+    return False
+
+
+def _gamescope_x_server(display: str) -> int | None:
+    """PID of the gamescope this runs under, if X display :display is its own"""
+    pid = _gamescope_ancestor()
+    if pid is None:
+        return None
+    try:
+        listening = _listening_unix_inodes(f"/tmp/.X11-unix/X{display}")
+        # gamescope itself holds the listening socket it hands to Xwayland.
+        # Should a version leave it to Xwayland alone (which is reparented to
+        # init), accept the Xwayland connected to this gamescope.
+        if listening and (listening & _socket_inodes(pid) or _xwayland_of(pid, listening)):
+            return pid
+    except OSError:
+        pass
+    return None
+
+
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
     _wrapper: list[str | PathLike[str]]
@@ -432,18 +547,54 @@ class Bwrap(CmdBuilder):
         self.ro_data("resolv.conf", f"nameserver {_NET_DNS}\n", "/etc/resolv.conf")
 
     def display(self) -> None:
-        # X11
-        self.rw("/tmp/.X11-unix")
-        self.rw("/tmp/.ICE-unix")
-        self.env("DISPLAY")
-        _XAUTHORITY = "XAUTHORITY"
-        self.ro(os.getenv(_XAUTHORITY, HOME / ".Xauthority"))
-        self.env(_XAUTHORITY)
-        # Wayland
+        """
+        BWRAP_X11 selects the X server the sandbox can use:
+          gamescope (default): only the X server of the gamescope this runs
+            nested in (`gamescope -- bwrap-… <command>`); refuses to start
+            otherwise
+          none: no X11 at all (e.g. a Wayland-only game)
+          host: the host X server (insecure: the app can log keys, read the
+            screen and type into other windows)
+        """
+        mode = os.getenv("BWRAP_X11", "gamescope")
+        if mode not in ("gamescope", "none", "host"):
+            sys.exit(f"Unknown BWRAP_X11={mode!r}")
+        gamescope = os.getenv("GAMESCOPE_WAYLAND_DISPLAY")
+        # X11: only the socket of $DISPLAY, never the whole directory
+        DISPLAY = os.getenv("DISPLAY", "")
+        m = re.fullmatch(r"(?:unix)?:(\d+)(?:\.\d+)?", DISPLAY)
+        if mode == "gamescope":
+            # Checked through the process tree, not the environment, so a
+            # stray GAMESCOPE_* variable can't hand out the host X server
+            pid = None if m is None else _gamescope_x_server(m[1])
+            if pid is None:
+                sys.exit(
+                    "BWRAP_X11=gamescope: not running nested in gamescope. "
+                    "Start it as `gamescope -- <command>` (Steam launch options: "
+                    "`gamescope -- bwrap-steam %command%`), or set BWRAP_X11=none "
+                    "(no X11) or BWRAP_X11=host (insecure, exposes the host X server)."
+                )
+            self.rw(f"/tmp/.X11-unix/X{m[1]}")
+            self.env("DISPLAY")
+        elif mode == "host" and DISPLAY:
+            if m is None:
+                logger.warning("Unsupported DISPLAY=%r, X11 not exposed", DISPLAY)
+            else:
+                logger.warning(
+                    "BWRAP_X11=host: exposing the host X server, the sandboxed "
+                    "app can log keys, read the screen and type into other "
+                    "windows. Run it nested in gamescope to prevent this."
+                )
+                self.rw(f"/tmp/.X11-unix/X{m[1]}")
+                self.env("DISPLAY")
+                _XAUTHORITY = "XAUTHORITY"
+                self.ro(os.getenv(_XAUTHORITY, HOME / ".Xauthority"))
+                self.env(_XAUTHORITY)
+        # Wayland: under gamescope, only gamescope's own compositor
         WAYLAND_DISPLAY = os.getenv("WAYLAND_DISPLAY")
-        for f in glob(f"{WAYLAND_DISPLAY}*", root_dir=XDG_RUNTIME_DIR):
-            self.rw(XDG_RUNTIME_DIR / f)
-        self.env("WAYLAND_DISPLAY")
+        if WAYLAND_DISPLAY and gamescope in (None, WAYLAND_DISPLAY):
+            self.rw(XDG_RUNTIME_DIR / WAYLAND_DISPLAY)
+            self.env("WAYLAND_DISPLAY")
 
     def gpus(self) -> None:
         self.dev("/dev/dri")

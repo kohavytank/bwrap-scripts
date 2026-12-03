@@ -8,8 +8,24 @@ bwrap-steam [additional bwrap options...] <command to execute...>
 ## Usage
 Set the _Launch Options_ of your game to:
 ```sh
-bwrap-steam %command%
+gamescope -- bwrap-steam %command%
 ```
+gamescope must come first, outside the sandbox: the game only sees
+gamescope's own X server, not the host's (see `BWRAP_X11` below).
+gamescope's options go before `--`, e.g. fullscreen at 2560×1440, 144 FPS:
+```sh
+gamescope -W 2560 -H 1440 -r 144 -f -- bwrap-steam %command%
+```
+
+> [!IMPORTANT]
+> Launch options set to just `bwrap-steam %command%` no longer start the game:
+> the wrapper refuses to run outside gamescope. Add `gamescope -- ` in front,
+> or, to keep exposing the host X server (insecure), use
+> `BWRAP_X11=host bwrap-steam %command%`.
+
+Run gamescope only once: a second gamescope nested inside it (e.g. also
+enabled in a launcher) makes gamescope's WSI layer show a
+"non-Gamescope swapchain" error dialog.
 
 # `bwrap-umu`
 `bwrap` wrapper for games launched with [UMU](https://github.com/Open-Wine-Components/umu-launcher)
@@ -34,8 +50,20 @@ Environment variable | Description | Set by _Heroic_ | Set by _Faugus_
 Variable | Description
 :-:|:--
 `BWRAP_NETWORK` | `internet` (default): internet only, the host and the LAN are blocked. `lan`: internet and LAN, the host is blocked. `none`: no network. `host`: share the host network (insecure). The host is blocked by its loopback and interface addresses; a router forwarding its public address back to the host (hairpin NAT) is not covered.
+`BWRAP_X11` | `gamescope` (default): only the X server of the [gamescope](https://github.com/ValveSoftware/gamescope) the wrapper runs nested in; refuses to start otherwise. `none`: no X11 (e.g. a game using Wine's Wayland driver). `host`: the host X server (insecure, see below).
 
 Requirements: [`pasta`](https://passt.top) (package `passt`) and `ip` (iproute2) for the `internet` and `lan` modes.
+
+> [!CAUTION]
+> **X11 is not isolated.** Any X11 client can log keys, read the screen and
+> type into other windows (e.g. a terminal). That's why games run nested in
+> gamescope by default (`gamescope -- bwrap-umu …`, or a launcher's gamescope
+> option if it starts gamescope outside the wrapper): the game then only sees
+> gamescope's own X server. The wrapper checks this through the process tree
+> (its gamescope ancestor must own `$DISPLAY`'s socket), not the environment.
+> `BWRAP_X11=host` gives up this protection and prints a warning.
+
+Requirements: [`gamescope`](https://github.com/ValveSoftware/gamescope) for the `gamescope` mode.
 
 Writable host paths that remain shared between all sandboxed games:
 the UMU runtime (`~/.local/share/umu`, `~/.cache/umu`), the protonfixes and
