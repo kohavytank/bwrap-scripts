@@ -104,13 +104,13 @@ Linux runtimes and Proton are read-only.
 - `/dev/hugepages` and `/dev/ntsync`, if present.
 
 ## D-Bus
-The game can talk to every XDG Desktop Portal service
-(`org.freedesktop.portal.*`) on the session bus. The portal can't tell this
-sandbox from a trusted host app, so interfaces like OpenURI, Screenshot,
-Background or DynamicLauncher act outside the sandbox without a prompt.
-`bwrap-steam` can also talk to Steam's launcher service
-(`$SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM`). On the system bus, nothing but the
-bus itself is reachable.
+Only harmless XDG Desktop Portal interfaces are reachable on the session bus
+(Settings, Inhibit, GameMode, Realtime, network/power/memory monitors, proxy
+resolver). The portal can't tell this sandbox from a trusted host app, so
+interfaces like OpenURI, Screenshot, Background or DynamicLauncher are blocked;
+add them in `DbusProxy.portals()` if a game needs one. `bwrap-steam` can also
+talk to Steam's launcher service (`$SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM`).
+On the system bus, nothing but the bus itself is reachable.
 
 ## Namespaces
 The game gets its own user, UTS and cgroup namespaces, and its own PID
