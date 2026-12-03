@@ -108,3 +108,12 @@ Background or DynamicLauncher act outside the sandbox without a prompt.
 `bwrap-steam` can also talk to Steam's launcher service
 (`$SRT_LAUNCHER_SERVICE_ALONGSIDE_STEAM`). On the system bus, nothing but the
 bus itself is reachable.
+
+## Namespaces
+The game gets its own user, UTS and cgroup namespaces, and its own PID
+namespace. Exceptions:
+- the IPC namespace stays shared with the host, as X11's MIT-SHM needs it;
+- `bwrap-steam` shares the host's PID namespace, as pressure-vessel does, so
+  the Steam API can see the running Steam client. This only holds with
+  `BWRAP_NETWORK=none` or `host`: in the other modes pasta always starts the
+  game in a new PID namespace.
