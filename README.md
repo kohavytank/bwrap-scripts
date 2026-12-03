@@ -82,3 +82,30 @@ Only harmless XDG Desktop Portal interfaces are reachable over D-Bus
 resolver). The portal can't tell this sandbox from a trusted host app, so
 interfaces like OpenURI, Screenshot, Background or DynamicLauncher are blocked;
 add them in `DbusProxy.portals()` if a game needs one.
+
+# `gamescope-switch`
+Switch between the windows shown inside a gamescope window (e.g. a game and
+its launcher or a dialog hidden behind it): gamescope shows one window at a
+time and has no Alt+Tab of its own.
+
+Start gamescope in the mode that lets the window be chosen, with the game
+run through `gamescope-switch run`. In that mode gamescope shows nothing until
+a window is chosen, so `run` keeps one chosen: each new window is shown as it
+opens, like gamescope does by default, and another one when the shown window
+closes. In Steam's _Launch Options_:
+```sh
+gamescope --virtual-connector-strategy SteamControlled -- gamescope-switch run bwrap-steam %command%
+```
+
+Then, from the desktop, e.g. bound to a keyboard shortcut (Cinnamon:
+_Keyboard_ → _Shortcuts_ → _Custom Shortcuts_):
+
+Command | Effect
+:--|:--
+`gamescope-switch` or `gamescope-switch next` | Show the next window
+`gamescope-switch prev` | Show the previous window
+`gamescope-switch list` | List the windows, `*` marking the shown one
+`gamescope-switch select <id or name>` | Show the window with that ID, or whose name contains that text
+
+It acts on the most recently started gamescope; use `--display :N` to pick
+another. Requires `xprop` (package `x11-utils`).
