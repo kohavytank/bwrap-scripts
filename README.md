@@ -76,8 +76,9 @@ be told apart from the internet.
 Writable host paths that remain shared between all sandboxed games:
 - the protonfixes and winetricks caches (`~/.cache/protonfixes`,
   `~/.cache/winetricks`);
-- the host's own shader caches (Mesa, RADV, NVIDIA): a game could poison the
-  caches of the host's GL and Vulkan apps, and of other sandboxed games;
+- the shader caches (Mesa, RADV, NVIDIA), in `~/.cache/bwrap-sandbox`: kept
+  apart from the host's, so they can't reach host apps, but a game could
+  poison another sandboxed game's;
 - `bwrap-umu`: the UMU runtime (`~/.local/share/umu`, `~/.cache/umu`). Don't
   run `umu-run` outside the sandbox, or a compromised game could plant code
   there that runs unsandboxed;
@@ -93,11 +94,13 @@ Linux runtimes and Proton are read-only.
 
 ## Devices
 - GPUs: `/dev/dri` and `/dev/nvidia*`.
-- Audio: `/dev/snd`, the PulseAudio socket and every PipeWire socket
-  (`pipewire-*`, including the privileged `pipewire-0-manager`). Like any
-  audio client, **the game can record from the microphone**.
-- Input: the whole `/dev/input`. If your user can read the keyboards (e.g. as
-  a member of the `input` group), the game can log keystrokes.
+- Audio: `/dev/snd`, the PulseAudio socket and the PipeWire socket
+  (`$PIPEWIRE_REMOTE`, never a privileged `*-manager` one). Like any audio
+  client, **the game can record from the microphone**.
+- Input: `/dev/input` is bound only if all the readable event devices are
+  joysticks. Otherwise (e.g. as a member of the `input` group) only the
+  joysticks are bound, one by one, so keyboards can't be logged, and
+  controllers plugged in later aren't seen until the game restarts.
 - `/dev/hugepages` and `/dev/ntsync`, if present.
 
 ## D-Bus
