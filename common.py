@@ -20,6 +20,8 @@ XDG_DATA_HOME = Path(os.getenv("XDG_DATA_HOME", HOME / ".local" / "share"))
 XDG_RUNTIME_DIR = Path(
     os.getenv("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
 )
+# Sandbox-private replacements for host caches that host programs also read
+SANDBOX_CACHE_HOME = XDG_CACHE_HOME / "bwrap-sandbox"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -187,6 +189,25 @@ def _host_addresses() -> list[str]:
     ]
 
 
+def _udev_props(dev: str) -> set[str]:
+    try:
+        rdev = os.stat(dev).st_rdev
+        data = Path(f"/run/udev/data/c{os.major(rdev)}:{os.minor(rdev)}")
+        return set(data.read_text().splitlines())
+    except OSError:
+        return set()
+
+
+def _is_joystick(dev: str) -> bool:
+    """
+    Whether udev knows an input device as a joystick and not a keyboard:
+    some keyboards and mice are also tagged as joysticks (which gives them
+    uaccess ACLs), and they would leak keystrokes
+    """
+    props = _udev_props(dev)
+    return "E:ID_INPUT_JOYSTICK=1" in props and "E:ID_INPUT_KEYBOARD=1" not in props
+
+
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
     _wrapper: list[str | PathLike[str]]
@@ -306,6 +327,10 @@ class Bwrap(CmdBuilder):
             tmp.replace(path)
         self.ro(path, dest, required=True)
 
+    def private_cache(self, name: str) -> None:
+        """Give the sandbox its own copy of a cache dir shared with host apps"""
+        self.rw(SANDBOX_CACHE_HOME / name, XDG_CACHE_HOME / name, create_dir=True)
+
     def env(self, key: str, value: str | PathLike[str] | None = None) -> None:
         if value is None:
             value = os.getenv(key)
@@ -388,22 +413,16 @@ class Bwrap(CmdBuilder):
         self.dev("/dev/dri")
         for d in glob("/dev/nvidia*"):
             self.dev(d)
-        # Shader caches
-        _MESA_SHADER_CACHE_DIR = "MESA_SHADER_CACHE_DIR"
-        MESA_SHADER_CACHE_DIR = Path(
-            os.getenv(_MESA_SHADER_CACHE_DIR, XDG_CACHE_HOME / "mesa_shader_cache")
-        )
-        self.rw(MESA_SHADER_CACHE_DIR, create_dir=True)
-        self.env(_MESA_SHADER_CACHE_DIR, MESA_SHADER_CACHE_DIR)
+        # Shader caches (kept apart from the host's, so poisoned entries
+        # cannot reach host GL/Vulkan apps). The cache locations always point
+        # to these private dirs, even if the host overrides them.
+        self.private_cache("mesa_shader_cache")
+        self.env("MESA_SHADER_CACHE_DIR", XDG_CACHE_HOME / "mesa_shader_cache")
         self.env("MESA_SHADER_CACHE_MAX_SIZE")
         self.env("MESA_SHADER_CACHE_DISABLE")
-        self.rw(XDG_CACHE_HOME / "radv_builtin_shaders", create_dir=True)
-        _GL_SHADER_DISK_CACHE_PATH = "__GL_SHADER_DISK_CACHE_PATH"
-        GL_SHADER_DISK_CACHE_PATH = Path(
-            os.getenv(_GL_SHADER_DISK_CACHE_PATH, XDG_CACHE_HOME / "nvidia" / "GLCache")
-        )
-        self.rw(GL_SHADER_DISK_CACHE_PATH, create_dir=True)
-        self.env(_GL_SHADER_DISK_CACHE_PATH, GL_SHADER_DISK_CACHE_PATH)
+        self.private_cache("radv_builtin_shaders")
+        self.private_cache("nvidia")
+        self.env("__GL_SHADER_DISK_CACHE_PATH", XDG_CACHE_HOME / "nvidia" / "GLCache")
         self.env("__GL_SHADER_DISK_CACHE_SIZE")
         self.env("__GL_SHADER_DISK_CACHE")
 
@@ -412,12 +431,40 @@ class Bwrap(CmdBuilder):
         self.dev("/dev/snd")
         # PulseAudio
         self.rw(XDG_RUNTIME_DIR / "pulse")
-        # PipeWire
-        for f in glob("pipewire-*", root_dir=XDG_RUNTIME_DIR):
-            self.rw(XDG_RUNTIME_DIR / f)
+        # PipeWire: a socket of $XDG_RUNTIME_DIR, never a path elsewhere nor
+        # a privileged *-manager socket
+        _PIPEWIRE_REMOTE = "PIPEWIRE_REMOTE"
+        PIPEWIRE_REMOTE = os.getenv(_PIPEWIRE_REMOTE, "pipewire-0")
+        if (
+            "/" in PIPEWIRE_REMOTE
+            or PIPEWIRE_REMOTE in ("", ".", "..")
+            or PIPEWIRE_REMOTE.endswith("-manager")
+        ):
+            logger.warning(
+                "%s=%r is not an unprivileged socket name, using pipewire-0",
+                _PIPEWIRE_REMOTE,
+                PIPEWIRE_REMOTE,
+            )
+            PIPEWIRE_REMOTE = "pipewire-0"
+        self.rw(XDG_RUNTIME_DIR / PIPEWIRE_REMOTE)
+        self.env(_PIPEWIRE_REMOTE, PIPEWIRE_REMOTE)
 
     def input(self) -> None:
-        self.dev("/dev/input")
+        events = glob("/dev/input/event*")
+        # Fail closed: a readable device not known to be a joystick (e.g. a
+        # keyboard, or anything when udev data is unavailable) is sensitive
+        sensitive_readable = any(
+            os.access(d, os.R_OK) and not _is_joystick(d) for d in events
+        )
+        if not sensitive_readable:
+            # Only joysticks are accessible: bind the dir to keep hotplug
+            self.dev("/dev/input")
+            return
+        # e.g. member of the "input" group: joysticks only
+        logger.warning("Non-joystick input devices are readable; exposing joysticks only")
+        for d in [*glob("/dev/input/js*"), *events]:
+            if _is_joystick(d):
+                self.dev(d)
 
     @override
     def exec(self) -> Never:
