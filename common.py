@@ -217,9 +217,10 @@ class Bwrap(CmdBuilder):
         self.ro("/bin", required=True)
         self.ro("/lib", required=True)
         self.ro("/lib64", required=True)
+        self.ro("/sbin")
         self.dir(XDG_RUNTIME_DIR, mode=0o0700)
         # Basic environment
-        self.env("PATH", "/usr/bin")
+        self.env("PATH", "/usr/bin:/usr/sbin")
         self.env("HOME")
         self.env("XDG_CACHE_HOME")
         self.env("XDG_CONFIG_HOME")

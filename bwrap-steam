@@ -35,7 +35,7 @@ for mount in os.getenv(_STEAM_COMPAT_MOUNTS, "").split(os.pathsep):
 bwrap.env(_STEAM_COMPAT_MOUNTS)
 bwrap.ro("/etc/ld.so.cache")
 bwrap.ro("/var/cache/ldconfig")
-bwrap.dev("/sys")
+bwrap.ro("/sys")
 bwrap.env("SRT_LOGGER_USE_JOURNAL")
 bwrap.env("SRT_LOG_LEVEL_PREFIX")
 bwrap.env("SRT_LOG_TO_JOURNAL")
