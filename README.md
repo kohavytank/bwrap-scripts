@@ -6,6 +6,8 @@
   `internet` and `lan` network modes
 - [`gamescope`](https://github.com/ValveSoftware/gamescope), for the
   `gamescope` display mode, and `ss` (iproute2), which its check may use
+- `xprop` (package `x11-utils` on Debian/Ubuntu, `xprop` on Fedora,
+  `xorg-xprop` on Arch), for `gamescope-switch`
 
 # `bwrap-steam`
 `bwrap` wrapper for games launched with Steam
@@ -162,3 +164,31 @@ namespace. Exceptions:
   the Steam API can see the running Steam client. This only holds with
   `BWRAP_NETWORK=none` or `host`: in the other modes pasta always starts the
   game in a new PID namespace.
+
+# `gamescope-switch`
+Switch between the windows shown inside a gamescope window (e.g. a game and
+its launcher or a dialog hidden behind it): gamescope shows one window at a
+time and has no Alt+Tab of its own.
+
+Start gamescope in the mode that lets the window be chosen, with the game
+run through `gamescope-switch run`. In that mode gamescope shows nothing until
+a window is chosen, so `run` keeps one chosen: each new window is shown as it
+opens, like gamescope does by default, and another one when the shown window
+closes. In Steam's _Launch Options_:
+```sh
+gamescope --virtual-connector-strategy SteamControlled -- gamescope-switch run bwrap-steam %command%
+```
+
+Then, from the desktop, e.g. bound to a keyboard shortcut (Cinnamon:
+_Keyboard_ → _Shortcuts_ → _Custom Shortcuts_):
+
+Command | Effect
+:--|:--
+`gamescope-switch` or `gamescope-switch next` | Show the next window
+`gamescope-switch prev` | Show the previous window
+`gamescope-switch list` | List the windows, `*` marking the shown one
+`gamescope-switch select <id or name>` | Show the window with that ID, or whose name contains that text
+
+It acts on the gamescope of `$DISPLAY` if there is one (i.e. when run inside
+gamescope), else on the most recently started gamescope; use `--display :N`
+to pick another. Requires `xprop`.
