@@ -4,6 +4,8 @@
   and [`xdg-dbus-proxy`](https://github.com/flatpak/xdg-dbus-proxy)
 - [`pasta`](https://passt.top) (package `passt`) and `ip` (iproute2), for the
   `internet` and `lan` network modes
+- [`gamescope`](https://github.com/ValveSoftware/gamescope), for the
+  `gamescope` display mode, and `ss` (iproute2), which its check may use
 
 # `bwrap-steam`
 `bwrap` wrapper for games launched with Steam
@@ -15,8 +17,24 @@ bwrap-steam [additional bwrap options...] <command to execute...>
 ## Usage
 Set the _Launch Options_ of your game to:
 ```sh
-bwrap-steam %command%
+gamescope -- bwrap-steam %command%
 ```
+gamescope must come first, outside the sandbox: the game only sees
+gamescope's own X server, not the host's (see [Display](#display)).
+gamescope's options go before `--`, e.g. fullscreen at 2560×1440, 144 FPS:
+```sh
+gamescope -W 2560 -H 1440 -r 144 -f -- bwrap-steam %command%
+```
+
+> [!IMPORTANT]
+> By default both wrappers refuse to start outside gamescope. To run a game
+> without it, set `BWRAP_X11=none` (no X11, e.g. for Wine's Wayland driver)
+> or `BWRAP_X11=host` (insecure, exposes the host X server), e.g.
+> `BWRAP_X11=none bwrap-steam %command%`.
+
+Run gamescope only once: a second gamescope nested inside it (e.g. also
+enabled in a launcher) makes gamescope's WSI layer show a
+"non-Gamescope swapchain" error dialog.
 
 # `bwrap-umu`
 `bwrap` wrapper for games launched with [UMU](https://github.com/Open-Wine-Components/umu-launcher)
@@ -26,12 +44,14 @@ bwrap-umu [additional bwrap options...] <command to execute...>
 ```
 
 ## Usage
-Make the launcher run `umu-run` through the wrapper, e.g.:
+Make the launcher run `umu-run` through gamescope and the wrapper, e.g.:
 ```sh
-bwrap-umu umu-run <game executable>
+gamescope -- bwrap-umu umu-run <game executable>
 ```
-Typically that means adding `bwrap-umu` as a wrapper command in the
-launcher's settings for the game.
+Typically that means adding `gamescope -- bwrap-umu` as a wrapper command in
+the launcher's settings for the game, or enabling the launcher's gamescope
+option and adding just `bwrap-umu`, as long as the launcher starts gamescope
+outside the wrapper. As with Steam, run gamescope only once.
 
 The wrapper reads these variables, set by the launcher:
 
@@ -55,7 +75,8 @@ These notes apply to both `bwrap-steam` and `bwrap-umu`.
 
 Variable | Description
 :-:|:--
-`BWRAP_NETWORK` | `internet` (default): IPv4 internet only, the host and the LAN are blocked. `lan`: internet (IPv4 and IPv6) and LAN, the host is blocked. `none`: no network. `host`: share the host network (insecure).
+`BWRAP_NETWORK` | `internet` (default): IPv4 internet only, the host and the LAN are blocked. `lan`: internet (IPv4 and IPv6) and LAN, the host is blocked. `none`: no network. `host`: share the host network (insecure, also gives up the X11 isolation, see [Display](#display)).
+`BWRAP_X11` | `gamescope` (default): only the X server of the gamescope the wrapper runs nested in; refuses to start otherwise. `none`: no X11. `host`: the host X server (insecure, see [Display](#display)).
 
 ## Network
 In the `internet` and `lan` modes the game runs in its own network namespace
@@ -67,10 +88,31 @@ be told apart from the internet.
 
 ## Display
 > [!CAUTION]
-> **X11 is not isolated.** X11 doesn't isolate its clients from each other:
-> any of them can log keys, read the screen and type into other windows (e.g.
-> a terminal). The game gets the host X server (the whole `/tmp/.X11-unix` and
-> `/tmp/.ICE-unix`, and the Xauthority file) and the host's Wayland sockets.
+> **`BWRAP_X11=host` and `BWRAP_NETWORK=host` give up the X11 isolation.**
+> X11 doesn't isolate its clients from each other: any of them can log keys,
+> read the screen and type into other windows (e.g. a terminal). By default
+> the game is run nested in gamescope (`gamescope -- bwrap-umu …`, or a
+> launcher's gamescope option if it starts gamescope outside the wrapper) and
+> only sees gamescope's own X server, so it can only reach the windows shown
+> inside that gamescope. The wrapper checks this through the process tree (its
+> gamescope ancestor must own `$DISPLAY`'s socket), not the environment.
+> - `BWRAP_X11=host` exposes the host X server instead, with all its windows.
+> - `BWRAP_NETWORK=host` shares the host's network namespace, where the host
+>   X server also listens on an abstract socket: the game can connect to it
+>   whatever `BWRAP_X11` says.
+>
+> Both print a warning.
+
+Only the socket of `$DISPLAY` is bound, never the whole `/tmp/.X11-unix`.
+Wayland: only the socket of `$WAYLAND_DISPLAY`; under gamescope, only
+gamescope's own, so outside gamescope (`BWRAP_X11=none` or `host`) the game
+can use the host's Wayland compositor.
+
+In the `gamescope` mode, gamescope's WSI Vulkan layer is also exposed (taken
+from the running gamescope's install, so it matches its version), with
+gamescope's Wayland socket and frame limiter file: Vulkan games then present
+straight to gamescope rather than through its Xwayland. Only the 64-bit layer
+is used if gamescope was built without the 32-bit one.
 
 ## Files
 Writable host paths that remain shared between all sandboxed games:
