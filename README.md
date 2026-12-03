@@ -63,6 +63,12 @@ Requirements: [`pasta`](https://passt.top) (package `passt`) and `ip` (iproute2)
 > (its gamescope ancestor must own `$DISPLAY`'s socket), not the environment.
 > `BWRAP_X11=host` gives up this protection and prints a warning.
 
+In the `gamescope` mode, gamescope's WSI Vulkan layer is also exposed (taken
+from the running gamescope's install, so it matches its version), with
+gamescope's Wayland socket and frame limiter file: Vulkan games then present
+straight to gamescope rather than through its Xwayland. Only the 64-bit layer
+is used if gamescope was built without the 32-bit one.
+
 Requirements: [`gamescope`](https://github.com/ValveSoftware/gamescope) for the `gamescope` mode.
 
 Writable host paths that remain shared between all sandboxed games:

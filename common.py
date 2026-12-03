@@ -576,6 +576,7 @@ class Bwrap(CmdBuilder):
                 )
             self.rw(f"/tmp/.X11-unix/X{m[1]}")
             self.env("DISPLAY")
+            self._gamescope_wsi(pid)
         elif mode == "host" and DISPLAY:
             if m is None:
                 logger.warning("Unsupported DISPLAY=%r, X11 not exposed", DISPLAY)
@@ -595,6 +596,70 @@ class Bwrap(CmdBuilder):
         if WAYLAND_DISPLAY and gamescope in (None, WAYLAND_DISPLAY):
             self.rw(XDG_RUNTIME_DIR / WAYLAND_DISPLAY)
             self.env("WAYLAND_DISPLAY")
+
+    def _gamescope_wsi(self, pid: int) -> None:
+        """
+        gamescope's WSI Vulkan layer, so Vulkan games present straight to
+        gamescope instead of through its Xwayland. Taken from the running
+        gamescope's own install, as the layer must match its version. Without
+        it games still work, through Xwayland.
+        """
+        GAMESCOPE_WAYLAND_DISPLAY = os.getenv("GAMESCOPE_WAYLAND_DISPLAY", "")
+        socket = XDG_RUNTIME_DIR / GAMESCOPE_WAYLAND_DISPLAY
+        if (
+            "/" in GAMESCOPE_WAYLAND_DISPLAY
+            or not GAMESCOPE_WAYLAND_DISPLAY
+            or not _holds_listening_socket(pid, socket)
+        ):
+            logger.warning("gamescope's Wayland socket not found, no gamescope WSI layer")
+            return
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            return
+        layers = glob(
+            str(
+                Path(exe).parent.parent
+                / "share/vulkan/implicit_layer.d/VkLayer_FROG_gamescope_wsi*.json"
+            )
+        )
+        if not layers:
+            logger.warning("gamescope's WSI layer not found next to %s", exe)
+            return
+        for manifest in map(Path, layers):
+            # A layer installed under /usr is already visible and searched
+            if manifest.is_relative_to("/usr"):
+                continue
+            try:
+                data = json.loads(manifest.read_text())
+                library_path = data["layer"]["library_path"]
+                library = Path(library_path)
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                # Not fatal: games still work through Xwayland
+                logger.warning("Skipping gamescope WSI layer %s: %r", manifest, e)
+                continue
+            # Visible only to the loader, not the whole host layer dir
+            dest = XDG_DATA_HOME / "vulkan" / "implicit_layer.d" / manifest.name
+            if "/" in library_path and not library.is_absolute():
+                # Relative to the manifest, which is mounted elsewhere: mount
+                # a copy pointing at the library's absolute path instead
+                library = (manifest.parent / library).resolve()
+                data["layer"]["library_path"] = str(library)
+                self.ro_data(f"gamescope-{manifest.name}", json.dumps(data, indent=4), dest)
+            else:
+                # Absolute, or a bare name found through the library path
+                self.ro(manifest, dest)
+            # Its directory also holds the libraries of its RUNPATH
+            if library.is_absolute() and not library.is_relative_to("/usr"):
+                self.ro(library.parent)
+        self.rw(socket)
+        self.env("GAMESCOPE_WAYLAND_DISPLAY")
+        self.env("ENABLE_GAMESCOPE_WSI")
+        # Frame limiter override, read-only for the layer
+        GAMESCOPE_LIMITER_FILE = os.getenv("GAMESCOPE_LIMITER_FILE")
+        if GAMESCOPE_LIMITER_FILE and Path(GAMESCOPE_LIMITER_FILE).parent == XDG_RUNTIME_DIR:
+            self.ro(GAMESCOPE_LIMITER_FILE)
+            self.env("GAMESCOPE_LIMITER_FILE")
 
     def gpus(self) -> None:
         self.dev("/dev/dri")
