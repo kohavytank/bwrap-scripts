@@ -41,3 +41,4 @@ Writable host paths that remain shared between all sandboxed games:
 the UMU runtime (`~/.local/share/umu`, `~/.cache/umu`), the protonfixes and
 winetricks caches. Don't run `umu-run` outside the sandbox, or a compromised
 game could plant code there that runs unsandboxed.
+Shader caches are kept separate from the host's, in `~/.cache/bwrap-sandbox`.

@@ -20,6 +20,8 @@ XDG_DATA_HOME = Path(os.getenv("XDG_DATA_HOME", HOME / ".local" / "share"))
 XDG_RUNTIME_DIR = Path(
     os.getenv("XDG_RUNTIME_DIR", Path("/run/user") / str(os.getuid()))
 )
+# Sandbox-private replacements for host caches that host programs also read
+SANDBOX_CACHE_HOME = XDG_CACHE_HOME / "bwrap-sandbox"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -306,6 +308,10 @@ class Bwrap(CmdBuilder):
             tmp.replace(path)
         self.ro(path, dest, required=True)
 
+    def private_cache(self, name: str) -> None:
+        """Give the sandbox its own copy of a cache dir shared with host apps"""
+        self.rw(SANDBOX_CACHE_HOME / name, XDG_CACHE_HOME / name, create_dir=True)
+
     def env(self, key: str, value: str | PathLike[str] | None = None) -> None:
         if value is None:
             value = os.getenv(key)
@@ -388,22 +394,16 @@ class Bwrap(CmdBuilder):
         self.dev("/dev/dri")
         for d in glob("/dev/nvidia*"):
             self.dev(d)
-        # Shader caches
-        _MESA_SHADER_CACHE_DIR = "MESA_SHADER_CACHE_DIR"
-        MESA_SHADER_CACHE_DIR = Path(
-            os.getenv(_MESA_SHADER_CACHE_DIR, XDG_CACHE_HOME / "mesa_shader_cache")
-        )
-        self.rw(MESA_SHADER_CACHE_DIR, create_dir=True)
-        self.env(_MESA_SHADER_CACHE_DIR, MESA_SHADER_CACHE_DIR)
+        # Shader caches (kept apart from the host's, so poisoned entries
+        # cannot reach host GL/Vulkan apps). The cache locations always point
+        # to these private dirs, even if the host overrides them.
+        self.private_cache("mesa_shader_cache")
+        self.env("MESA_SHADER_CACHE_DIR", XDG_CACHE_HOME / "mesa_shader_cache")
         self.env("MESA_SHADER_CACHE_MAX_SIZE")
         self.env("MESA_SHADER_CACHE_DISABLE")
-        self.rw(XDG_CACHE_HOME / "radv_builtin_shaders", create_dir=True)
-        _GL_SHADER_DISK_CACHE_PATH = "__GL_SHADER_DISK_CACHE_PATH"
-        GL_SHADER_DISK_CACHE_PATH = Path(
-            os.getenv(_GL_SHADER_DISK_CACHE_PATH, XDG_CACHE_HOME / "nvidia" / "GLCache")
-        )
-        self.rw(GL_SHADER_DISK_CACHE_PATH, create_dir=True)
-        self.env(_GL_SHADER_DISK_CACHE_PATH, GL_SHADER_DISK_CACHE_PATH)
+        self.private_cache("radv_builtin_shaders")
+        self.private_cache("nvidia")
+        self.env("__GL_SHADER_DISK_CACHE_PATH", XDG_CACHE_HOME / "nvidia" / "GLCache")
         self.env("__GL_SHADER_DISK_CACHE_SIZE")
         self.env("__GL_SHADER_DISK_CACHE")
 
