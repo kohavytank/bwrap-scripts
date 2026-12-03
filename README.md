@@ -42,3 +42,9 @@ the UMU runtime (`~/.local/share/umu`, `~/.cache/umu`), the protonfixes and
 winetricks caches. Don't run `umu-run` outside the sandbox, or a compromised
 game could plant code there that runs unsandboxed.
 Shader caches are kept separate from the host's, in `~/.cache/bwrap-sandbox`.
+
+Only harmless XDG Desktop Portal interfaces are reachable over D-Bus
+(Settings, Inhibit, GameMode, Realtime, network/power/memory monitors, proxy
+resolver). The portal can't tell this sandbox from a trusted host app, so
+interfaces like OpenURI, Screenshot, Background or DynamicLauncher are blocked;
+add them in `DbusProxy.portals()` if a game needs one.

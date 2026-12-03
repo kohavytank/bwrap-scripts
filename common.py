@@ -86,7 +86,7 @@ class DbusProxy(CmdBuilder):
         )
         self.session_opt("log")
         self.session_opt("filter")
-        self.session_talk("org.freedesktop.portal.*")
+        self.portals()
         self.system_args(
             "unix:path=/run/dbus/system_bus_socket",
             self.system_bus,
@@ -120,6 +120,42 @@ class DbusProxy(CmdBuilder):
     def session_own(self, name: str | None) -> None:
         if name:
             self.session_opt("own", name)
+
+    def session_call(self, name: str, rule: str) -> None:
+        self.session_opt("call", f"{name}={rule}")
+
+    def session_broadcast(self, name: str, rule: str) -> None:
+        self.session_opt("broadcast", f"{name}={rule}")
+
+    def portals(self) -> None:
+        """
+        Allow only harmless XDG Desktop Portal interfaces. The portal treats
+        this sandbox as a trusted host app (it is not a Flatpak), so
+        interfaces such as Background, DynamicLauncher, OpenURI, Screenshot,
+        Camera or Location could act outside the sandbox without a prompt.
+        """
+        PORTAL = "org.freedesktop.portal.Desktop"
+        PATH = "/org/freedesktop/portal/desktop"
+        self.session_see(PORTAL)
+        for method in (
+            "org.freedesktop.DBus.Properties.Get",
+            "org.freedesktop.DBus.Properties.GetAll",
+            "org.freedesktop.portal.Settings.*",
+            "org.freedesktop.portal.Inhibit.*",
+            "org.freedesktop.portal.GameMode.*",
+            "org.freedesktop.portal.Realtime.*",
+            "org.freedesktop.portal.NetworkMonitor.*",
+            "org.freedesktop.portal.PowerProfileMonitor.*",
+            "org.freedesktop.portal.MemoryMonitor.*",
+            "org.freedesktop.portal.ProxyResolver.*",
+        ):
+            self.session_call(PORTAL, f"{method}@{PATH}")
+        # Request and session objects created by those calls
+        self.session_call(PORTAL, f"org.freedesktop.portal.Request.Close@{PATH}/*")
+        self.session_call(PORTAL, f"org.freedesktop.portal.Session.Close@{PATH}/*")
+        # Signals: setting/monitor changes and request responses
+        self.session_broadcast(PORTAL, f"*@{PATH}")
+        self.session_broadcast(PORTAL, f"*@{PATH}/*")
 
     def system_args(self, *args: str | PathLike[str]) -> None:
         self._system_args += args
