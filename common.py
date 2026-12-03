@@ -1,8 +1,11 @@
+import json
 import logging
 import os
 import random
 import shlex
+import shutil
 import string
+import subprocess
 import sys
 from glob import glob
 from os import PathLike
@@ -45,7 +48,10 @@ class CmdBuilder:
 
     def exec(self) -> Never:
         logger.info("%s", self)
-        os.execvp(self._program, self._argv)
+        # self.cmd rather than self._argv: subclasses may prepend a wrapper
+        # (Bwrap runs inside pasta for network isolation)
+        cmd = [str(a) for a in self.cmd]
+        os.execvp(cmd[0], [Path(cmd[0]).name, *cmd[1:]])
 
 
 class DbusProxy(CmdBuilder):
@@ -152,12 +158,43 @@ class DbusProxy(CmdBuilder):
         return self._popen
 
 
+# Network namespace layout used with pasta. 198.18.0.0/15 is reserved for
+# benchmarking, so it never collides with a real LAN.
+_NET_ADDR = "198.18.0.2"
+_NET_GW = "198.18.0.1"
+_NET_DNS = "198.18.0.3"
+# Private, link-local, CGNAT (Tailscale) and multicast ranges
+_LAN_RANGES = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+)
+
+
+def _host_addresses() -> list[str]:
+    """Addresses of the host's own interfaces, except loopback"""
+    out = subprocess.run(
+        ["ip", "-j", "addr", "show"], check=True, capture_output=True, text=True
+    ).stdout
+    return [
+        a["local"]
+        for iface in json.loads(out)
+        for a in iface.get("addr_info", [])
+        if a.get("local") and a.get("scope") != "host"
+    ]
+
+
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
+    _wrapper: list[str | PathLike[str]]
 
     def __init__(self, dbus_proxy: DbusProxy) -> None:
         super().__init__("bwrap")
         self.dbus_proxy = dbus_proxy
+        self._wrapper = []
         # Base options
         self.opt("die-with-parent")
         self.opt("new-session")
@@ -189,6 +226,11 @@ class Bwrap(CmdBuilder):
             "/run/dbus/system_bus_socket",
             required=True,
         )
+
+    @override
+    @property
+    def cmd(self) -> list[str | PathLike[str]]:
+        return self._wrapper + super().cmd
 
     def _perms(self, mode: int) -> None:
         self.opt("perms", f"{mode:04o}")
@@ -241,6 +283,18 @@ class Bwrap(CmdBuilder):
     ) -> None:
         self._bind("ro-bind", src, dest, create_dir, required)
 
+    def ro_data(self, name: str, data: str, dest: str | PathLike[str]) -> None:
+        # A real file rather than --ro-bind-data: pressure-vessel re-binds it
+        # in its nested container, which fails for bwrap's unlinked temp file
+        DATA_DIR = XDG_RUNTIME_DIR / ".bwrap-sandbox"
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        path = DATA_DIR / name
+        if not path.exists() or path.read_text() != data:
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(data)
+            tmp.replace(path)
+        self.ro(path, dest, required=True)
+
     def env(self, key: str, value: str | PathLike[str] | None = None) -> None:
         if value is None:
             value = os.getenv(key)
@@ -248,7 +302,62 @@ class Bwrap(CmdBuilder):
             self.opt("setenv", key, value)
 
     def network(self) -> None:
-        self.ro("/etc/resolv.conf")
+        """
+        BWRAP_NETWORK selects the network access:
+          internet (default): internet only; the host and the LAN blocked
+          lan: internet and LAN; the host blocked
+          none: no network at all
+          host: share the host network (insecure, exposes host X11/services)
+        The host is blocked through its loopback and its interface addresses
+        at launch; a router forwarding its public address back to the host
+        (hairpin NAT) can still reach host services exposed that way.
+        """
+        mode = os.getenv("BWRAP_NETWORK", "internet")
+        if mode == "host":
+            logger.warning(
+                "BWRAP_NETWORK=host: the sandbox can reach host services, "
+                "the LAN and abstract sockets like the host X server"
+            )
+            self.ro("/etc/resolv.conf")
+            return
+        if mode == "none":
+            self.opt("unshare-net")
+            return
+        # pasta runs bwrap inside its own network namespace
+        if mode not in ("internet", "lan"):
+            sys.exit(f"Unknown BWRAP_NETWORK={mode!r}")
+        for tool, package in (("pasta", "passt"), ("ip", "iproute2")):
+            if shutil.which(tool) is None:
+                sys.exit(
+                    f"{tool} (from {package}) is required for network access; "
+                    "install it or set BWRAP_NETWORK=none"
+                )
+        self._wrapper = [
+            "pasta",
+            "--config-net",
+            "--quiet",
+            "--no-map-gw",
+            # No port forwarding in either direction
+            *("-t", "none", "-u", "none", "-T", "none", "-U", "none"),
+            *("-a", _NET_ADDR, "-n", "24", "-g", _NET_GW),
+            *("--dns-forward", _NET_DNS),
+        ]
+        # The host's own addresses: pasta would otherwise reach services
+        # listening on them (e.g. 0.0.0.0) through its host-side sockets
+        routes = _host_addresses()
+        if mode == "internet":
+            # IPv6 LAN addresses are global, so they can't be blackholed
+            self._wrapper.append("-4")
+            routes = [*_LAN_RANGES, *(r for r in routes if ":" not in r)]
+        # Runs inside pasta's namespaces, before bwrap drops capabilities
+        self._wrapper += [
+            "--",
+            "sh",
+            "-c",
+            'set -e; for r in $0; do ip route replace blackhole "$r"; done; exec "$@"',
+            " ".join(dict.fromkeys(routes)),
+        ]
+        self.ro_data("resolv.conf", f"nameserver {_NET_DNS}\n", "/etc/resolv.conf")
 
     def display(self) -> None:
         # X11
