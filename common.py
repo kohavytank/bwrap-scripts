@@ -412,9 +412,23 @@ class Bwrap(CmdBuilder):
         self.dev("/dev/snd")
         # PulseAudio
         self.rw(XDG_RUNTIME_DIR / "pulse")
-        # PipeWire
-        for f in glob("pipewire-*", root_dir=XDG_RUNTIME_DIR):
-            self.rw(XDG_RUNTIME_DIR / f)
+        # PipeWire: a socket of $XDG_RUNTIME_DIR, never a path elsewhere nor
+        # a privileged *-manager socket
+        _PIPEWIRE_REMOTE = "PIPEWIRE_REMOTE"
+        PIPEWIRE_REMOTE = os.getenv(_PIPEWIRE_REMOTE, "pipewire-0")
+        if (
+            "/" in PIPEWIRE_REMOTE
+            or PIPEWIRE_REMOTE in ("", ".", "..")
+            or PIPEWIRE_REMOTE.endswith("-manager")
+        ):
+            logger.warning(
+                "%s=%r is not an unprivileged socket name, using pipewire-0",
+                _PIPEWIRE_REMOTE,
+                PIPEWIRE_REMOTE,
+            )
+            PIPEWIRE_REMOTE = "pipewire-0"
+        self.rw(XDG_RUNTIME_DIR / PIPEWIRE_REMOTE)
+        self.env(_PIPEWIRE_REMOTE, PIPEWIRE_REMOTE)
 
     def input(self) -> None:
         self.dev("/dev/input")
