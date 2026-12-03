@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""
+Switch the window shown by gamescope, which has no Alt+Tab of its own.
+
+Needs gamescope started with `--virtual-connector-strategy SteamControlled`:
+then gamescope shows the window named by GAMESCOPECTRL_BASELAYER_WINDOW on
+its X server's root window, picked from GAMESCOPE_FOCUSABLE_WINDOWS. In that
+mode it shows nothing until a window is picked, so start the game through
+`run`, which keeps a window picked:
+
+  gamescope --virtual-connector-strategy SteamControlled -- \
+      gamescope-switch run bwrap-steam %command%
+
+From the desktop (e.g. bound to a keyboard shortcut):
+  gamescope-switch [next]     show the next window
+  gamescope-switch prev       show the previous window
+  gamescope-switch list       list the windows, * marking the shown one
+  gamescope-switch select X   show the window with ID X or a name containing X
+"""
+
+import argparse
+import logging
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FOCUSABLE = "GAMESCOPE_FOCUSABLE_WINDOWS"
+CONTROL = "GAMESCOPECTRL_BASELAYER_WINDOW"
+FOCUSED = "GAMESCOPE_FOCUSED_WINDOW"
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def xprop(display: str, *args: str) -> str:
+    try:
+        return subprocess.run(
+            ["xprop", "-display", display, *args],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def root_cardinals(display: str, atom: str) -> list[int] | None:
+    """Values of a CARDINAL property of the root window, None if unset"""
+    m = re.search(rf"^{atom}\(CARDINAL\) =(.*)$", xprop(display, "-root", atom), re.M)
+    if m is None:
+        return None
+    return [int(v) for v in m[1].replace(",", " ").split()]
+
+
+def triplets(display: str) -> list[tuple[int, int, int]]:
+    """(window, appid, pid) of each window gamescope can show"""
+    values = root_cardinals(display, FOCUSABLE) or []
+    return list(zip(values[::3], values[1::3], values[2::3]))
+
+
+def windows(display: str) -> list[int]:
+    return [w for w, _, _ in triplets(display)]
+
+
+def shown(display: str) -> int | None:
+    for atom in (CONTROL, FOCUSED):
+        values = root_cardinals(display, atom)
+        if values:
+            return values[0]
+    return None
+
+
+def show(display: str, window: int) -> None:
+    xprop(display, "-root", "-f", CONTROL, "32c", "-set", CONTROL, str(window))
+
+
+def name(display: str, window: int, pid: int) -> str:
+    """The window's title, else its class, else its process's name"""
+    out = xprop(display, "-id", str(window), "_NET_WM_NAME", "WM_NAME", "WM_CLASS")
+    for atom in ("_NET_WM_NAME", "WM_NAME", "WM_CLASS"):
+        m = re.search(rf'^{atom}\([^)]*\) = "(.*?)"', out, re.M)
+        if m and m[1]:
+            return m[1]
+    try:
+        return f"({Path(f'/proc/{pid}/comm').read_text().strip()})"
+    except OSError:
+        return "?"
+
+
+def find_display() -> str:
+    """$DISPLAY if it is a gamescope's, else the newest gamescope X server"""
+    env = os.getenv("DISPLAY", "")
+    if env and root_cardinals(env, FOCUSABLE) is not None:
+        return env
+    sockets = sorted(
+        Path("/tmp/.X11-unix").glob("X*"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    for socket in sockets:
+        display = f":{socket.name[1:]}"
+        if root_cardinals(display, FOCUSABLE) is not None:
+            return display
+    sys.exit("No gamescope X server found")
+
+
+def cycle(display: str, step: int) -> None:
+    wins = windows(display)
+    if not wins:
+        sys.exit("gamescope has no window to show")
+    current = shown(display)
+    i = wins.index(current) + step if current in wins else 0
+    show(display, wins[i % len(wins)])
+
+
+def select(display: str, pattern: str) -> None:
+    wins = triplets(display)
+    matches = [w for w, _, _ in wins if pattern in (str(w), hex(w))]
+    matches = matches or [
+        w for w, _, pid in wins if pattern.lower() in name(display, w, pid).lower()
+    ]
+    if not matches:
+        sys.exit(f"No window matches {pattern!r}")
+    show(display, matches[0])
+
+
+def list_windows(display: str) -> None:
+    current = shown(display)
+    for w, _, pid in triplets(display):
+        logger.info("%s %10s  %s", "*" if w == current else " ", hex(w), name(display, w, pid))
+
+
+def watch(display: str) -> None:
+    """
+    Keep a window shown: show each new window, like gamescope does by
+    default, and another one when the shown window goes away. Ends with the
+    X server.
+    """
+    seen: list[int] = []
+    spy = subprocess.Popen(
+        ["xprop", "-display", display, "-spy", "-root", FOCUSABLE, CONTROL],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    assert spy.stdout is not None
+    for _ in spy.stdout:
+        wins = windows(display)
+        new = [w for w in wins if w not in seen]
+        seen = [w for w in seen if w in wins] + new
+        current = (root_cardinals(display, CONTROL) or [None])[0]
+        if new:
+            show(display, new[-1])
+        elif seen and current not in seen:
+            show(display, seen[-1])  # the most recent window left
+
+
+def run(display: str, command: list[str]) -> None:
+    if not command:
+        sys.exit("run: no command given")
+    subprocess.Popen(
+        [sys.executable, "-I", os.path.abspath(__file__), "--display", display, "watch"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    )
+    os.execvp(command[0], command)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--display", help="gamescope's X display, e.g. :1")
+    sub = parser.add_subparsers(dest="action")
+    sub.add_parser("next")
+    sub.add_parser("prev")
+    sub.add_parser("list")
+    sub.add_parser("select").add_argument("pattern")
+    sub.add_parser("watch")
+    sub.add_parser("run").add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    if args.action == "run":
+        # Inside gamescope: its X server is $DISPLAY, which may not be up yet
+        display = args.display or os.getenv("DISPLAY") or sys.exit("run: no DISPLAY")
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        return run(display, command)
+    display = args.display or find_display()
+    match args.action:
+        case "next" | None:
+            cycle(display, 1)
+        case "prev":
+            cycle(display, -1)
+        case "list":
+            list_windows(display)
+        case "select":
+            select(display, args.pattern)
+        case "watch":
+            watch(display)
+
+
+if __name__ == "__main__":
+    main()
