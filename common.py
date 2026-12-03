@@ -189,6 +189,25 @@ def _host_addresses() -> list[str]:
     ]
 
 
+def _udev_props(dev: str) -> set[str]:
+    try:
+        rdev = os.stat(dev).st_rdev
+        data = Path(f"/run/udev/data/c{os.major(rdev)}:{os.minor(rdev)}")
+        return set(data.read_text().splitlines())
+    except OSError:
+        return set()
+
+
+def _is_joystick(dev: str) -> bool:
+    """
+    Whether udev knows an input device as a joystick and not a keyboard:
+    some keyboards and mice are also tagged as joysticks (which gives them
+    uaccess ACLs), and they would leak keystrokes
+    """
+    props = _udev_props(dev)
+    return "E:ID_INPUT_JOYSTICK=1" in props and "E:ID_INPUT_KEYBOARD=1" not in props
+
+
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
     _wrapper: list[str | PathLike[str]]
@@ -431,7 +450,21 @@ class Bwrap(CmdBuilder):
         self.env(_PIPEWIRE_REMOTE, PIPEWIRE_REMOTE)
 
     def input(self) -> None:
-        self.dev("/dev/input")
+        events = glob("/dev/input/event*")
+        # Fail closed: a readable device not known to be a joystick (e.g. a
+        # keyboard, or anything when udev data is unavailable) is sensitive
+        sensitive_readable = any(
+            os.access(d, os.R_OK) and not _is_joystick(d) for d in events
+        )
+        if not sensitive_readable:
+            # Only joysticks are accessible: bind the dir to keep hotplug
+            self.dev("/dev/input")
+            return
+        # e.g. member of the "input" group: joysticks only
+        logger.warning("Non-joystick input devices are readable; exposing joysticks only")
+        for d in [*glob("/dev/input/js*"), *events]:
+            if _is_joystick(d):
+                self.dev(d)
 
     @override
     def exec(self) -> Never:
