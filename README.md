@@ -1,7 +1,19 @@
-# Requirements
+# Installation
+```sh
+./deploy
+```
+copies the scripts to `~/.local/opt/bwrap-scripts` and links `bwrap-steam`,
+`bwrap-umu` and `gamescope-switch` into `~/.local/bin`, which must be in your
+`PATH`. Run it again after each change. Point launchers at the links (e.g.
+`~/.local/bin/bwrap-umu`) rather than at the copies or the repository: they
+then keep working if the scripts move. `--prefix` and `--bin-dir` pick other
+directories, `--dry-run` only shows what would be done.
+
+Requirements:
 - Python 3.12 or later
 - [`bwrap`](https://github.com/containers/bubblewrap) (package `bubblewrap`)
   and [`xdg-dbus-proxy`](https://github.com/flatpak/xdg-dbus-proxy)
+- `git`, for `deploy`
 - [`pasta`](https://passt.top) (package `passt`) and `ip` (iproute2), for the
   `internet` and `lan` network modes
 - [`gamescope`](https://github.com/ValveSoftware/gamescope), for the
