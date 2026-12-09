@@ -100,6 +100,11 @@ forwarding its public address back to the host (hairpin NAT) is not covered.
 The `internet` mode disables IPv6, as IPv6 LAN addresses are global and can't
 be told apart from the internet.
 
+The sandbox's network interface gets a MAC address derived from
+`/etc/machine-id`: it stays the same across launches, as some launchers tie
+a saved login to the network adapters and would otherwise forget it each
+time, and it doesn't reveal the host's real MAC address.
+
 ## Display
 > [!CAUTION]
 > **`BWRAP_X11=host` and `BWRAP_NETWORK=host` give up the X11 isolation.**

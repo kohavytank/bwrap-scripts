@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -224,6 +225,25 @@ def _host_addresses() -> list[str]:
         for a in iface.get("addr_info", [])
         if a.get("local") and a.get("scope") != "host"
     ]
+
+
+def _sandbox_mac() -> str | None:
+    """
+    A MAC address for the sandbox's network interface that stays the same
+    across launches: otherwise the kernel picks a random one each time, and
+    launchers that tie a saved login to the network adapters forget it.
+    Derived from the machine ID, so the host's real MAC isn't exposed.
+    """
+    try:
+        machine_id = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        return None
+    if not machine_id:
+        return None
+    mac = bytearray(hashlib.sha256(f"bwrap-scripts:{machine_id}".encode()).digest()[:6])
+    # Locally administered, unicast
+    mac[0] = (mac[0] | 0x02) & ~0x01
+    return ":".join(f"{b:02x}" for b in mac)
 
 
 def _udev_props(dev: str) -> set[str]:
@@ -529,6 +549,14 @@ class Bwrap(CmdBuilder):
             *("-a", _NET_ADDR, "-n", "24", "-g", _NET_GW),
             *("--dns-forward", _NET_DNS),
         ]
+        mac = _sandbox_mac()
+        if mac is None:
+            logger.warning(
+                "Can't read /etc/machine-id: the sandbox's MAC address changes "
+                "at each launch, which may log games out"
+            )
+        else:
+            self._wrapper += ["--ns-mac-addr", mac]
         # The host's own addresses: pasta would otherwise reach services
         # listening on them (e.g. 0.0.0.0) through its host-side sockets
         routes = _host_addresses()
