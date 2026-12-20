@@ -182,6 +182,25 @@ namespace. Exceptions:
   `BWRAP_NETWORK=none` or `host`: in the other modes pasta always starts the
   game in a new PID namespace.
 
+## AppArmor (Ubuntu 26.04, Linux Mint 27)
+- Ubuntu's `bwrap-userns-restrict` profile confines `/usr/bin/bwrap` and denies
+  every capability to what it runs, so pressure-vessel couldn't nest its own
+  bwrap in the sandbox. The sandbox is therefore started from a private copy,
+  `~/.cache/bwrap-sandbox/bin/bwrap`, replaced whenever it differs from
+  `/usr/bin/bwrap` (security updates included). The copy is unconfined, like
+  any other program of the user. pressure-vessel is pointed at `/usr/bin/bwrap`
+  (`PRESSURE_VESSEL_BWRAP`), so the game it runs stays under that profile.
+  Where `kernel.apparmor_restrict_unprivileged_userns` is on, the copy
+  couldn't create the sandbox, and `/usr/bin/bwrap` is used directly.
+- pasta closes every file descriptor it inherits, so bwrap can't hold
+  xdg-dbus-proxy's `--sync-fd` through it. In the `internet` and `lan` modes
+  the wrapper stays running as pasta's parent and holds it instead; the proxy
+  exits with the wrapper.
+- pasta's own profile has no signal rules: nothing can signal pasta, not even
+  `SIGKILL`. The wrapper forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the bwrap
+  under pasta, which ends the sandbox, and pasta exits with it. If the wrapper
+  is killed with `SIGKILL`, the sandbox keeps running.
+
 # `gamescope-switch`
 Switch between the windows shown inside a gamescope window (e.g. a game and
 its launcher or a dialog hidden behind it): gamescope shows one window at a

@@ -6,6 +6,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -379,12 +380,52 @@ def _gamescope_x_server(display: str) -> int | None:
     return None
 
 
+SYSTEM_BWRAP = Path("/usr/bin/bwrap")
+
+
+def _outer_bwrap() -> Path:
+    """
+    The bwrap that starts the sandbox: a private copy of the system one.
+
+    Ubuntu's bwrap-userns-restrict AppArmor profile (loaded since Mint 27)
+    attaches to /usr/bin/bwrap and denies every capability to what it runs,
+    so pressure-vessel couldn't nest its own bwrap in a sandbox started from
+    it. Started from the copy, the sandbox is unconfined, like any other
+    program of the user, while pressure-vessel's own sandbox, which runs the
+    game, goes through /usr/bin/bwrap (PRESSURE_VESSEL_BWRAP) and stays
+    confined by that profile.
+
+    The copy follows the system one, security updates included. Where
+    unprivileged user namespaces are restricted, it couldn't create the
+    sandbox at all, so the system bwrap is used instead.
+    """
+    try:
+        restricted = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text()
+    except OSError:
+        restricted = "0"
+    if restricted.strip() != "0" or not SYSTEM_BWRAP.exists():
+        return SYSTEM_BWRAP
+    copy = SANDBOX_CACHE_HOME / "bin" / "bwrap"
+    system = SYSTEM_BWRAP.read_bytes()
+    try:
+        if copy.read_bytes() == system:
+            return copy
+    except OSError:
+        pass
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    tmp = copy.with_name(f".bwrap.{os.getpid()}")
+    tmp.write_bytes(system)
+    tmp.chmod(0o755)
+    os.replace(tmp, copy)
+    return copy
+
+
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
     _wrapper: list[str | PathLike[str]]
 
     def __init__(self, dbus_proxy: DbusProxy, unshare_pid: bool = True) -> None:
-        super().__init__("bwrap")
+        super().__init__(_outer_bwrap())
         self.dbus_proxy = dbus_proxy
         self._wrapper = []
         # Base options
@@ -418,9 +459,13 @@ class Bwrap(CmdBuilder):
         self.env("XDG_CONFIG_HOME")
         self.env("XDG_DATA_HOME")
         self.env("XDG_RUNTIME_DIR", XDG_RUNTIME_DIR)
+        # pressure-vessel would otherwise use its bundled bwrap, which no
+        # AppArmor profile confines (see _outer_bwrap)
+        if SYSTEM_BWRAP.exists():
+            self.env("PRESSURE_VESSEL_BWRAP", SYSTEM_BWRAP)
         # D-Bus
         # REF: https://wiki.archlinux.org/title/Bubblewrap/Examples#Steam
-        self.opt("sync-fd", str(self.dbus_proxy.read_fd))
+        # --sync-fd is added in cmd: it can't be used through pasta
         DBUS_SESSION_BUS = XDG_RUNTIME_DIR / "bus"
         self.rw(self.dbus_proxy.session_bus, DBUS_SESSION_BUS, required=True)
         self.env("DBUS_SESSION_BUS_ADDRESS", f"unix:path={DBUS_SESSION_BUS}")
@@ -433,7 +478,11 @@ class Bwrap(CmdBuilder):
     @override
     @property
     def cmd(self) -> list[str | PathLike[str]]:
-        return self._wrapper + super().cmd
+        program, *argv = super().cmd
+        # pasta (passt >= 2025) closes every inherited fd above stderr, so
+        # bwrap can't get the sync fd through it; exec() holds it instead
+        sync = [] if self._wrapper else ["--sync-fd", str(self.dbus_proxy.read_fd)]
+        return [*self._wrapper, program, *sync, *argv]
 
     def _perms(self, mode: int) -> None:
         self.opt("perms", f"{mode:04o}")
@@ -749,7 +798,42 @@ class Bwrap(CmdBuilder):
     @override
     def exec(self) -> Never:
         self.dbus_proxy.spawn()
-        super().exec()
+        if not self._wrapper:
+            super().exec()
+        # Stay as pasta's parent: xdg-dbus-proxy exits once the read end of
+        # its sync pipe, held here, closes, i.e. when this process exits
+        logger.info("%s", self)
+        proc = Popen([str(a) for a in self.cmd])
+
+        # pasta's AppArmor profile (Ubuntu/Mint) has no signal rules, so it
+        # can't be signalled, not even with SIGKILL or PDEATHSIG: signal its
+        # child bwrap instead (--die-with-parent ends the sandbox), and pasta
+        # exits with it
+        def forward(sig: int, _frame: object) -> None:
+            for pid in _children(proc.pid):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, forward)
+        rc = proc.wait()
+        sys.exit(128 - rc if rc < 0 else rc)
+
+
+def _children(ppid: int) -> list[int]:
+    pids = []
+    for stat in glob("/proc/[0-9]*/stat"):
+        try:
+            with open(stat) as f:
+                # Fields after the parenthesised comm: state, ppid, …
+                fields = f.read().rpartition(")")[2].split()
+        except OSError:
+            continue
+        if int(fields[1]) == ppid:
+            pids.append(int(stat.split("/")[2]))
+    return pids
 
 
 def main(bwrap: Bwrap, command: list[str]) -> Never:
