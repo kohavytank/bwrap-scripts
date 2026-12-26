@@ -6,7 +6,6 @@ import random
 import re
 import shlex
 import shutil
-import signal
 import string
 import subprocess
 import sys
@@ -53,8 +52,6 @@ class CmdBuilder:
 
     def exec(self) -> Never:
         logger.info("%s", self)
-        # self.cmd rather than self._argv: subclasses may prepend a wrapper
-        # (Bwrap runs inside pasta for network isolation)
         cmd = [str(a) for a in self.cmd]
         os.execvp(cmd[0], [Path(cmd[0]).name, *cmd[1:]])
 
@@ -422,12 +419,16 @@ def _outer_bwrap() -> Path:
 
 class Bwrap(CmdBuilder):
     dbus_proxy: DbusProxy
-    _wrapper: list[str | PathLike[str]]
+    # pasta's command, less the PID to attach to, and the routes to block in
+    # its network. Empty when pasta isn't used
+    _pasta: list[str]
+    _blocked_routes: list[str]
 
     def __init__(self, dbus_proxy: DbusProxy, unshare_pid: bool = True) -> None:
         super().__init__(_outer_bwrap())
         self.dbus_proxy = dbus_proxy
-        self._wrapper = []
+        self._pasta = []
+        self._blocked_routes = []
         # Base options
         self.opt("die-with-parent")
         self.opt("new-session")
@@ -465,7 +466,7 @@ class Bwrap(CmdBuilder):
             self.env("PRESSURE_VESSEL_BWRAP", SYSTEM_BWRAP)
         # D-Bus
         # REF: https://wiki.archlinux.org/title/Bubblewrap/Examples#Steam
-        # --sync-fd is added in cmd: it can't be used through pasta
+        self.opt("sync-fd", str(self.dbus_proxy.read_fd))
         DBUS_SESSION_BUS = XDG_RUNTIME_DIR / "bus"
         self.rw(self.dbus_proxy.session_bus, DBUS_SESSION_BUS, required=True)
         self.env("DBUS_SESSION_BUS_ADDRESS", f"unix:path={DBUS_SESSION_BUS}")
@@ -474,15 +475,6 @@ class Bwrap(CmdBuilder):
             "/run/dbus/system_bus_socket",
             required=True,
         )
-
-    @override
-    @property
-    def cmd(self) -> list[str | PathLike[str]]:
-        program, *argv = super().cmd
-        # pasta (passt >= 2025) closes every inherited fd above stderr, so
-        # bwrap can't get the sync fd through it; exec() holds it instead
-        sync = [] if self._wrapper else ["--sync-fd", str(self.dbus_proxy.read_fd)]
-        return [*self._wrapper, program, *sync, *argv]
 
     def _perms(self, mode: int) -> None:
         self.opt("perms", f"{mode:04o}")
@@ -579,7 +571,6 @@ class Bwrap(CmdBuilder):
         if mode == "none":
             self.opt("unshare-net")
             return
-        # pasta runs bwrap inside its own network namespace
         if mode not in ("internet", "lan"):
             sys.exit(f"Unknown BWRAP_NETWORK={mode!r}")
         for tool, package in (("pasta", "passt"), ("ip", "iproute2")):
@@ -588,7 +579,7 @@ class Bwrap(CmdBuilder):
                     f"{tool} (from {package}) is required for network access; "
                     "install it or set BWRAP_NETWORK=none"
                 )
-        self._wrapper = [
+        self._pasta = [
             "pasta",
             "--config-net",
             "--quiet",
@@ -605,22 +596,18 @@ class Bwrap(CmdBuilder):
                 "at each launch, which may log games out"
             )
         else:
-            self._wrapper += ["--ns-mac-addr", mac]
+            self._pasta += ["--ns-mac-addr", mac]
         # The host's own addresses: pasta would otherwise reach services
         # listening on them (e.g. 0.0.0.0) through its host-side sockets
         routes = _host_addresses()
         if mode == "internet":
             # IPv6 LAN addresses are global, so they can't be blackholed
-            self._wrapper.append("-4")
+            self._pasta.append("-4")
             routes = [*_LAN_RANGES, *(r for r in routes if ":" not in r)]
-        # Runs inside pasta's namespaces, before bwrap drops capabilities
-        self._wrapper += [
-            "--",
-            "sh",
-            "-c",
-            'set -e; for r in $0; do ip route replace blackhole "$r"; done; exec "$@"',
-            " ".join(dict.fromkeys(routes)),
-        ]
+        self._blocked_routes = list(dict.fromkeys(routes))
+        # Even for bwrap-steam: a game with network access can't see or signal
+        # the host's processes
+        self.opt("unshare-pid")
         self.ro_data("resolv.conf", f"nameserver {_NET_DNS}\n", "/etc/resolv.conf")
 
     def display(self) -> None:
@@ -795,45 +782,58 @@ class Bwrap(CmdBuilder):
             if _is_joystick(d):
                 self.dev(d)
 
+    def _enter_network(self) -> None:
+        """
+        Move this process, which then becomes bwrap, to a network namespace
+        that pasta connects to the internet.
+
+        pasta could start bwrap itself, but it would also give it a new IPC
+        namespace. The MIT-SHM segment IDs that the game sends to the X server
+        would then designate unrelated segments of the host, if any: apps
+        crash with a BadValue X error when such a segment is too small.
+        """
+        # Started before leaving the host's network, as pasta connects through
+        # it, but waits for the namespaces to exist
+        read_fd, write_fd = os.pipe()
+        pasta = Popen(
+            ["sh", "-c", 'read -r _ && exec "$@"', "sh", *self._pasta, str(os.getpid())],
+            stdin=read_fd,
+        )
+        os.close(read_fd)
+        uid, gid = os.getuid(), os.getgid()
+        try:
+            os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+            # Root in this namespace, to set up its routes. bwrap then creates
+            # another user namespace, without any capability on this one
+            Path("/proc/self/setgroups").write_text("deny")
+            Path("/proc/self/uid_map").write_text(f"0 {uid} 1")
+            Path("/proc/self/gid_map").write_text(f"0 {gid} 1")
+        except OSError as e:
+            sys.exit(f"Can't create the sandbox's network namespace: {e}")
+        os.write(write_fd, b"\n")
+        os.close(write_fd)
+        # pasta goes to the background once the network is ready, and exits
+        # with this process
+        if pasta.wait() != 0:
+            sys.exit("pasta couldn't set up the sandbox's network")
+        try:
+            for route in self._blocked_routes:
+                subprocess.run(["ip", "route", "replace", "blackhole", route], check=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            sys.exit(f"Can't block the host and the LAN: {e}")
+        try:
+            # Allow unprivileged ping, like pasta does for commands it starts
+            Path("/proc/sys/net/ipv4/ping_group_range").write_text("0 0")
+        except OSError as e:
+            logger.warning("ping won't work in the sandbox: %s", e)
+
     @override
     def exec(self) -> Never:
         self.dbus_proxy.spawn()
-        if not self._wrapper:
-            super().exec()
-        # Stay as pasta's parent: xdg-dbus-proxy exits once the read end of
-        # its sync pipe, held here, closes, i.e. when this process exits
-        logger.info("%s", self)
-        proc = Popen([str(a) for a in self.cmd])
-
-        # pasta's AppArmor profile (Ubuntu/Mint) has no signal rules, so it
-        # can't be signalled, not even with SIGKILL or PDEATHSIG: signal its
-        # child bwrap instead (--die-with-parent ends the sandbox), and pasta
-        # exits with it
-        def forward(sig: int, _frame: object) -> None:
-            for pid in _children(proc.pid):
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
-
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, forward)
-        rc = proc.wait()
-        sys.exit(128 - rc if rc < 0 else rc)
-
-
-def _children(ppid: int) -> list[int]:
-    pids = []
-    for stat in glob("/proc/[0-9]*/stat"):
-        try:
-            with open(stat) as f:
-                # Fields after the parenthesised comm: state, ppid, …
-                fields = f.read().rpartition(")")[2].split()
-        except OSError:
-            continue
-        if int(fields[1]) == ppid:
-            pids.append(int(stat.split("/")[2]))
-    return pids
+        if self._pasta:
+            logger.info("%s", shlex.join(self._pasta))
+            self._enter_network()
+        super().exec()
 
 
 def main(bwrap: Bwrap, command: list[str]) -> Never:

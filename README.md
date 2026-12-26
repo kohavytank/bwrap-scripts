@@ -176,11 +176,18 @@ On the system bus, nothing but the bus itself is reachable.
 ## Namespaces
 The game gets its own user, UTS and cgroup namespaces, and its own PID
 namespace. Exceptions:
-- the IPC namespace stays shared with the host, as X11's MIT-SHM needs it;
+- the IPC namespace stays shared with the host, as X11's MIT-SHM needs it: the
+  game can reach the System V shared memory of the user's other apps;
 - `bwrap-steam` shares the host's PID namespace, as pressure-vessel does, so
   the Steam API can see the running Steam client. This only holds with
-  `BWRAP_NETWORK=none` or `host`: in the other modes pasta always starts the
-  game in a new PID namespace.
+  `BWRAP_NETWORK=none` or `host`: in the other modes the game always gets its
+  own PID namespace.
+
+In the `internet` and `lan` modes the wrapper creates the network namespace
+itself and has pasta attach to it, rather than letting pasta start the game:
+pasta would also create an IPC namespace, where the MIT-SHM segment IDs sent to
+the X server designate unrelated segments of the host. Apps then crash with
+`BadValue … X_ShmPutImage` whenever such a segment is too small.
 
 ## AppArmor (Ubuntu 26.04, Linux Mint 27)
 - Ubuntu's `bwrap-userns-restrict` profile confines `/usr/bin/bwrap` and denies
@@ -192,14 +199,6 @@ namespace. Exceptions:
   (`PRESSURE_VESSEL_BWRAP`), so the game it runs stays under that profile.
   Where `kernel.apparmor_restrict_unprivileged_userns` is on, the copy
   couldn't create the sandbox, and `/usr/bin/bwrap` is used directly.
-- pasta closes every file descriptor it inherits, so bwrap can't hold
-  xdg-dbus-proxy's `--sync-fd` through it. In the `internet` and `lan` modes
-  the wrapper stays running as pasta's parent and holds it instead; the proxy
-  exits with the wrapper.
-- pasta's own profile has no signal rules: nothing can signal pasta, not even
-  `SIGKILL`. The wrapper forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the bwrap
-  under pasta, which ends the sandbox, and pasta exits with it. If the wrapper
-  is killed with `SIGKILL`, the sandbox keeps running.
 
 # `gamescope-switch`
 Switch between the windows shown inside a gamescope window (e.g. a game and
