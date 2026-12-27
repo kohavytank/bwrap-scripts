@@ -7,6 +7,8 @@ from common import *
 dbus_proxy = DbusProxy()
 bwrap = Bwrap(dbus_proxy)
 # Runtimes
+# Launchers prefer the umu-run in PATH, if any, over the one they download
+bwrap.ro(shutil.which("umu-run"))
 bwrap.ro(XDG_DATA_HOME / "faugus-launcher" / "umu-run")
 bwrap.ro(XDG_CONFIG_HOME / "heroic" / "tools" / "runtimes")
 bwrap.ro("/etc/ld.so.cache")
