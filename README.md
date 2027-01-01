@@ -223,7 +223,8 @@ Command | Effect
 `gamescope-switch prev` | Show the previous window
 `gamescope-switch list` | List the windows, `*` marking the shown one
 `gamescope-switch select <id or name>` | Show the window with that ID, or whose name contains that text
+`gamescope-switch close` | Ask the shown window to close, like Alt+F4 (the program may ask to confirm, or ignore it)
 
 It acts on the gamescope of `$DISPLAY` if there is one (i.e. when run inside
 gamescope), else on the most recently started gamescope; use `--display :N`
-to pick another. Requires `xprop`.
+to pick another. Requires `xprop`, and `libX11` (which `xprop` uses) for `close`.
